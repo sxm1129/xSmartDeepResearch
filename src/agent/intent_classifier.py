@@ -53,7 +53,7 @@ class IntentClassifier:
                 messages=[{"role": "user", "content": CLASSIFICATION_PROMPT.format(query=query)}],
                 response_format={"type": "json_object"},
                 temperature=0,
-                max_tokens=100
+                max_tokens=512
             )
             
             raw_content = response.choices[0].message.content

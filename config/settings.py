@@ -16,9 +16,10 @@ class Settings(BaseSettings):
     serper_api_key: str = Field(default="", env="SERPER_API_KEY")
     jina_api_key: str = Field(default="", env="JINA_API_KEY")
     api_key: str = Field(default="", env="API_KEY") # Legacy fallback
-    openrouter_key: str = Field(default="", env="OPENROUTER_KEY") # Primary LLM Key
+    openrouter_key: str = Field(default="", env="OPENROUTER_KEY") # Legacy OpenRouter Key
     api_base: str = Field(default="https://openrouter.ai/api/v1", env="API_BASE")
-    kimi_api_key: str = Field(default="", env="KIMI_API_KEY")
+    llm_api_key: str = Field(default="", env="LLM_API_KEY") # Primary OpenAI-compatible MaaS/LLM Key
+    kimi_api_key: str = Field(default="", env="KIMI_API_KEY") # Legacy priority key
     llm_base_url: str = Field(default="", env="LLM_BASE_URL")
     dashscope_api_key: str = Field(default="", env="DASHSCOPE_API_KEY")
     
@@ -84,8 +85,8 @@ class Settings(BaseSettings):
 
     @property
     def effective_api_key(self) -> str:
-        """LLM API Key: Kimi 优先, OpenRouter 兜底"""
-        return self.kimi_api_key or self.openrouter_key or self.api_key
+        """LLM API Key: LLM_API_KEY 优先, 其次 KIMI_API_KEY, OpenRouter 兜底"""
+        return self.llm_api_key or self.kimi_api_key or self.openrouter_key or self.api_key
 
     @property
     def effective_api_base(self) -> str:

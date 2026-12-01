@@ -59,12 +59,12 @@ def mask_key(key: str) -> str:
 async def get_settings():
     """获取当前系统设置"""
     return SettingsResponse(
-        model_name=settings.model_name,
+        model_name=settings.effective_model_name,
         temperature=settings.temperature,
         top_p=settings.top_p,
         max_iterations=settings.max_llm_call_per_run,
         max_context_tokens=settings.max_context_tokens,
-        openrouter_api_key_masked=mask_key(settings.openrouter_key or settings.api_key),
+        openrouter_api_key_masked=mask_key(settings.effective_api_key),
         serper_api_key_masked=mask_key(settings.serper_api_key),
         jina_api_key_masked=mask_key(settings.jina_api_key)
     )
@@ -72,12 +72,15 @@ async def get_settings():
 @router.post("", response_model=SettingsResponse, dependencies=[Depends(verify_admin_key)])
 async def update_settings(update: SettingsUpdate):
     """更新系统设置 (运行时更新 + 持久化)"""
+    global _models_cache
     from src.api.dependencies import get_session_manager
     session_manager = get_session_manager()
     
     if update.model_name is not None:
         settings.model_name = update.model_name
+        settings.llm_model = update.model_name
         await asyncio.to_thread(session_manager.save_setting, "model_name", update.model_name)
+        await asyncio.to_thread(session_manager.save_setting, "llm_model", update.model_name)
     if update.temperature is not None:
         settings.temperature = update.temperature
         await asyncio.to_thread(session_manager.save_setting, "temperature", str(update.temperature))
@@ -92,10 +95,13 @@ async def update_settings(update: SettingsUpdate):
         await asyncio.to_thread(session_manager.save_setting, "max_context_tokens", str(update.max_context_tokens))
         
     if update.openrouter_api_key:
+        settings.llm_api_key = update.openrouter_api_key
         settings.openrouter_key = update.openrouter_api_key
         settings.api_key = update.openrouter_api_key
+        await asyncio.to_thread(session_manager.save_setting, "llm_api_key", update.openrouter_api_key)
         await asyncio.to_thread(session_manager.save_setting, "openrouter_key", update.openrouter_api_key)
         await asyncio.to_thread(session_manager.save_setting, "api_key", update.openrouter_api_key)
+        _models_cache = {"data": [], "expiry": 0}
         
     if update.serper_api_key:
         settings.serper_api_key = update.serper_api_key
@@ -116,50 +122,63 @@ async def update_settings(update: SettingsUpdate):
 
 @router.get("/models")
 async def get_available_models():
-    """从 OpenRouter 获取可用模型列表"""
+    """从当前配置的 OpenAI 兼容 LLM/MaaS 端点获取可用模型列表"""
     global _models_cache
     
     # Check cache
     now = time.time()
     if _models_cache["data"] and now < _models_cache["expiry"]:
         return _models_cache["data"]
-        
-    api_key = settings.openrouter_key or settings.api_key
+
+    fallback_models = [
+        {"id": "lf/deepseek-v4.1-flash", "name": "lf/deepseek-v4.1-flash"},
+        {"id": "lf/qwen4-max", "name": "lf/qwen4-max"},
+        {"id": "lf/deepseek-v4-pro", "name": "lf/deepseek-v4-pro"},
+        {"id": "lf/qwen3.8-flash", "name": "lf/qwen3.8-flash"},
+    ]
+    current_model = settings.effective_model_name
+    if current_model and not any(m["id"] == current_model for m in fallback_models):
+        fallback_models.insert(0, {"id": current_model, "name": current_model})
+
+    api_key = settings.effective_api_key
+    api_base = (settings.effective_api_base or "https://openrouter.ai/api/v1").rstrip("/")
+    models_url = f"{api_base}/models"
+
     if not api_key or "your" in api_key:
-        # Return fallback models if no key
-        return [
-            {"id": "gpt-4o", "name": "GPT-4o"},
-            {"id": "openai/gpt-4o-mini", "name": "GPT-4o Mini"},
-            {"id": "z-ai/glm-4.7-flash", "name": "GLM-4.7 Flash"},
-            {"id": "deepseek/deepseek-chat", "name": "DeepSeek Chat"}
-        ]
+        return fallback_models
         
     try:
         async with httpx.AsyncClient() as client:
             response = await client.get(
-                "https://openrouter.ai/api/v1/models",
+                models_url,
                 headers={"Authorization": f"Bearer {api_key}"},
                 timeout=10.0
             )
             if response.status_code != 200:
-                logger.warning(f"OpenRouter models API returned {response.status_code}")
-                return [
-                    {"id": "gpt-4o", "name": "GPT-4o (Fallback)"},
-                    {"id": "openai/gpt-4o-mini", "name": "GPT-4o Mini"},
-                    {"id": "z-ai/glm-4.7-flash", "name": "GLM-4.7 Flash"},
-                    {"id": "deepseek/deepseek-chat", "name": "DeepSeek Chat"}
-                ]
+                logger.warning(f"Models API ({models_url}) returned {response.status_code}")
+                return fallback_models
             
             data = response.json()
             
             models = []
             for m in data.get("data", []):
+                # Filter out non-text or inactive models when MaaS metadata is present
+                if m.get("output_modality") and m.get("output_modality") != "text":
+                    continue
+                if m.get("status") and m.get("status") != "active":
+                    continue
+                model_id = m.get("id")
+                if not model_id:
+                    continue
                 models.append({
-                    "id": m.get("id"),
-                    "name": m.get("name"),
-                    "context_length": m.get("context_length"),
-                    "pricing": m.get("pricing")
+                    "id": model_id,
+                    "name": m.get("name") or m.get("model_name") or model_id,
+                    "context_length": m.get("context_length") or m.get("max_context_tokens"),
+                    "pricing": m.get("pricing") or m.get("price_model")
                 })
+
+            if not models:
+                return fallback_models
             
             # Update cache
             _models_cache["data"] = models
@@ -167,8 +186,5 @@ async def get_available_models():
             
             return models
     except Exception as e:
-        # If error, return fallback and don't cache expiry
-        return [
-            {"id": "gpt-4o", "name": "GPT-4o"},
-            {"id": "openai/gpt-4o-mini", "name": "GPT-4o Mini"}
-        ]
+        logger.warning(f"Failed to fetch models from {models_url}: {e}")
+        return fallback_models

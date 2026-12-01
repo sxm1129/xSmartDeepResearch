@@ -67,14 +67,14 @@ async def lifespan(app: FastAPI):
                         setattr(settings, key, value.lower() == 'true')
                     else:
                         # AUDIT T3 fix: don't overwrite api keys with empty strings from DB if .env has them
-                        if "api_key" in key and not value:
+                        if ("api_key" in key or key == "openrouter_key") and not value:
                             continue
                         setattr(settings, key, value)
             logger.info("Settings loaded from DB")
     except Exception as e:
         logger.warning(f"Failed to load settings from DB: {e}")
 
-    logger.info(f"Model: {settings.model_name}")
+    logger.info(f"Model: {settings.effective_model_name} (Base: {settings.effective_api_base})")
     logger.info(f"Tools: {get_available_tools()}")
     
     yield
